@@ -1,0 +1,147 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LSPDFR Agency Editor</title>
+<meta name="claude:search" content="An editor for LSPDFR XML config files in the browser. Change vehicles, EUP outfits, loadouts, regions and spawn chances per agency, then download the edited file. Plain form layout for GTA V police mod setups.">
+<style>
+:root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0);--bg:#f4f5f7;--card:#fff;--fg:#17202b;--line:#ccd2da;--ac:#1d5fbf;--warn:#a3420a;color-scheme:light}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#11161d;--card:#1a212b;--fg:#e6ebf2;--line:#323c49;--ac:#7db0ff;--warn:#ffb27a;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#11161d;--card:#1a212b;--fg:#e6ebf2;--line:#323c49;--ac:#7db0ff;--warn:#ffb27a;color-scheme:dark}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif}
+main{max-width:860px;margin:auto}
+input,select,button{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 8px;max-width:100%}
+button{cursor:pointer}button.on{border-color:var(--ac);color:var(--ac);font-weight:600}
+.bar{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+details{background:var(--card);border:1px solid var(--line);border-radius:8px;margin:6px 0;padding:8px 10px}
+summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
+.row span{flex:1 1 220px;overflow-wrap:anywhere;font-family:monospace;font-size:12px}
+.row input{flex:1 1 200px}
+#msg{color:var(--warn);white-space:pre-line}
+</style>
+<main>
+<h1>LSPDFR Agency Editor</h1>
+<p>Open XML files such as agency.xml, outfits.xml, inventory.xml, regions.xml or your Ultimate Backup files. Nothing is uploaded, and your originals are never changed.</p>
+<input type="file" id="open" accept=".xml" multiple>
+<div class="bar"><select id="file" aria-label="File"></select><button id="undo">Undo</button><button id="save">Download edited</button><button id="bak">Download original (.bak)</button></div>
+<div class="bar" id="tabs"></div>
+<div class="bar"><input id="q" placeholder="Filter by agency, e.g. lspd"><input id="from" placeholder="Replace value"><input id="to" placeholder="With"><button id="rep">Replace all shown</button></div>
+<p id="msg"></p>
+<div id="list"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const CATS={All:/./,Vehicles:/vehicle/i,Uniforms:/outfit|eup|ped|component|prop|drawable|texture/i,Loadouts:/loadout|weapon|inventory|item/i,'Regions & chances':/region|zone|chance|distance/i};
+let files=[],cur=0,cat='All',open=new Set(),downloads=null;
+if(window.claude)claude.use('downloads').then(d=>downloads=d);
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
+const unesc=s=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&');
+function parse(t){
+ const re=/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<\/([^\s>]+)\s*>|<([^\s\/>!?]+)((?:\s+[^\s=\/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/g;
+ const top={kids:[]},stack=[top];let m;
+ while(m=re.exec(t)){
+  if(m[2]){
+   const n={tag:m[2],start:m.index,openEnd:re.lastIndex,end:re.lastIndex,kids:[],attrs:[]};
+   const base=m.index+1+m[2].length,ar=/([^\s=]+)\s*=\s*(["'])([\s\S]*?)\2/g;let a;
+   while(a=ar.exec(m[3])){const s=base+a.index+a[0].length-1-a[3].length;n.attrs.push({name:a[1],s,e:s+a[3].length})}
+   stack[stack.length-1].kids.push(n);
+   if(!m[4])stack.push(n);
+  }else if(m[1]){const n=stack.pop();n.closeStart=m.index;n.end=re.lastIndex}
+ }
+ return top.kids[0];
+}
+function fields(t,n,path,out){
+ const f={node:n,path,items:[]};out.push(f);
+ for(const a of n.attrs)f.items.push({label:'@'+a.name,s:a.s,e:a.e});
+ if(!n.kids.length&&n.closeStart!==undefined){
+  const raw=t.slice(n.openEnd,n.closeStart);
+  if(!raw.includes('<!')){const s=n.openEnd+(raw.trim()?raw.length-raw.trimStart().length:0);f.items.push({label:'value',s,e:s+raw.trim().length})}
+ }
+ for(const k of n.kids)fields(t,k,path+' › '+k.tag,out);
+ return out;
+}
+const val=(t,i)=>unesc(t.slice(i.s,i.e));
+function view(){
+ const f=files[cur];if(!f)return[];
+ const q=$('q').value.toLowerCase(),re=CATS[cat];
+ return parse(f.text).kids.map((r,idx)=>{
+  const all=fields(f.text,r,r.tag,[]);
+  const nm=r.kids.find(k=>/^(scriptname|name|shortname)$/i.test(k.tag)&&!k.kids.length&&k.closeStart!==undefined);
+  const attr=r.attrs.find(a=>/name/i.test(a.name));
+  const label=nm?f.text.slice(nm.openEnd,nm.closeStart):attr?f.text.slice(attr.s,attr.e):r.tag+' #'+(idx+1);
+  const rows=all.filter(x=>re.test(x.path+' '+x.items.map(i=>i.label+' '+val(f.text,i)).join(' ')));
+  return{idx,label:unesc(label.trim()),rows,hit:!q||f.text.slice(r.start,r.end).toLowerCase().includes(q)};
+ }).filter(r=>r.hit&&r.rows.length);
+}
+function change(t){const f=files[cur];f.history.push(f.text);f.text=t;render()}
+function splice(s,e,v){const t=files[cur].text;change(t.slice(0,s)+v+t.slice(e))}
+function lineStart(t,p){while(p>0&&(t[p-1]===' '||t[p-1]==='\t'))p--;return p}
+function el(tag,text,parent){const e=document.createElement(tag);if(text)e.textContent=text;if(parent)parent.append(e);return e}
+function warnings(t){
+ const out=[],walk=n=>{
+  const a=Object.fromEntries(n.attrs.map(x=>[x.name.toLowerCase(),t.slice(x.s,x.e)]));
+  if('chance'in a&&!/^\d+$/.test(a.chance))out.push(`<${n.tag}> chance “${a.chance}” should be a whole number`);
+  if('chance'in a&&'spawn_distance'in a&&n.tag==='VehicleSet')out.push('A VehicleSet has both chance and spawn_distance, which can crash the game');
+  n.kids.forEach(walk)};
+ walk(parse(t));return[...new Set(out)].slice(0,6);
+}
+function render(){
+ const f=files[cur],list=$('list');list.textContent='';
+ for(const b of $('tabs').children)b.className=b.textContent===cat?'on':'';
+ if(!f)return;
+ $('msg').textContent=warnings(f.text).join('\n');
+ const recs=view();
+ if(!recs.length)el('p','Nothing matches this tab and filter.',list);
+ for(const r of recs){
+  const d=el('details','',list),key=cur+':'+r.idx;el('summary',r.label,d);
+  const fill=()=>{
+   if(d.childElementCount>1)return;
+   for(const x of r.rows){
+    const head=el('div','',d);head.className='row';el('span',x.path,head);
+    const n=x.node;
+    el('button','Duplicate',head).onclick=()=>{const t=f.text,s=lineStart(t,n.start),gap=t[s-1]==='\n'?(t.includes('\r\n')?'\r\n':'\n')+t.slice(s,n.start):'';splice(n.end,n.end,gap+t.slice(n.start,n.end))};
+    el('button','Delete',head).onclick=()=>{const t=f.text;let s=lineStart(t,n.start);if(t[s-1]==='\n')s--;if(t[s-1]==='\r')s--;splice(s,n.end,'')};
+    for(const i of x.items){
+     const row=el('label','',d);row.className='row';el('span','   '+i.label,row);
+     const inp=el('input','',row);inp.value=val(f.text,i);
+     inp.onchange=()=>splice(i.s,i.e,esc(inp.value));
+    }
+   }
+  };
+  d.ontoggle=()=>{if(d.open){open.add(key);fill()}else open.delete(key)};
+  if(open.has(key)){fill();d.open=true}
+ }
+}
+$('open').onchange=async e=>{
+ const bad=[];
+ for(const file of e.target.files){
+  const text=new TextDecoder('utf-8',{ignoreBOM:true}).decode(await file.arrayBuffer());
+  if(new DOMParser().parseFromString(text.replace(/^\uFEFF/,''),'application/xml').querySelector('parsererror')){bad.push(file.name);continue}
+  files.push({name:file.name,text,original:text,history:[]});
+ }
+ $('file').textContent='';files.forEach((f,i)=>el('option',f.name,$('file')).value=i);
+ cur=Math.max(files.length-1,0);$('file').value=cur;open.clear();render();
+ if(bad.length)$('msg').textContent='Could not read (invalid XML): '+bad.join(', ');
+ e.target.value='';
+};
+for(const c in CATS)el('button',c,$('tabs')).onclick=()=>{cat=c;render()};
+$('file').onchange=e=>{cur=+e.target.value;open.clear();render()};
+$('q').oninput=render;
+$('undo').onclick=()=>{const f=files[cur];if(f&&f.history.length){f.text=f.history.pop();render()}};
+$('rep').onclick=()=>{
+ const f=files[cur],from=$('from').value;if(!f||!from)return;
+ const hits=view().flatMap(r=>r.rows).flatMap(x=>x.items).filter(i=>val(f.text,i)===from).sort((a,b)=>b.s-a.s);
+ let t=f.text;for(const i of hits)t=t.slice(0,i.s)+esc($('to').value)+t.slice(i.e);
+ if(hits.length)change(t);
+ $('msg').textContent='Replaced '+hits.length+' value(s).';
+};
+async function save(orig){
+ const f=files[cur];if(!f)return;
+ const filename=orig?f.name+'.bak':f.name,data=orig?f.original:f.text;
+ if(downloads){try{await downloads.save({filename,data})}catch(e){
+  try{await downloads.save({filename:filename+'.txt',data});$('msg').textContent='Saved with .txt added. Remove it before using the file.'}
+  catch(e2){$('msg').textContent='The file was not saved.'}}}
+ else{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type:'text/xml'}));a.download=filename;a.click()}
+}
+$('save').onclick=()=>save(false);$('bak').onclick=()=>save(true);
+</script>
